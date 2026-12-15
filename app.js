@@ -1,0 +1,471 @@
+"use strict";
+
+// Clip data format: see tools/build_data.py.
+const BASE_COLS = 192;
+const BASE_ROWS = 108;
+const FPS = 30;
+const FRAME_BYTES = (BASE_COLS * BASE_ROWS) / 8;
+const WIDTH = 1920;
+const HEIGHT = 1080;
+const START_FRAME = 29 * FPS; // The clip opens on a blank screen; start on a silhouette.
+const MIN_LUMA_GAP = 0.2;
+
+const ui = Object.fromEntries([
+  "preview", "screenMessage", "screenText", "retryLoad", "play", "seek", "time", "mute",
+  "settings", "fileError", "contrastNote", "sizeNote", "create", "progressBox",
+  "progressText", "progress", "cancel", "download", "exportNote",
+].map((id) => [id, document.getElementById(id)]));
+const DEFAULT_EXPORT_NOTE = ui.exportNote.textContent;
+
+const slots = {
+  dark: { defaultColor: "#000000", color: "#000000", image: null, hasAlpha: false, request: 0 },
+  light: { defaultColor: "#ffffff", color: "#ffffff", image: null, hasAlpha: false, request: 0 },
+};
+let cols = 64;
+let clip = null; // { bytes, count, audioBlob }
+let currentFrame = START_FRAME;
+let exportJob = null; // { cancelled }
+let downloadUrl = null;
+const audio = new Audio();
+
+/* ---------- Clip ---------- */
+
+async function fetchAsset(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return response;
+}
+
+async function unpackFrames(response) {
+  const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
+  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+  for (let i = FRAME_BYTES; i < bytes.length; i++) bytes[i] ^= bytes[i - FRAME_BYTES];
+  return bytes;
+}
+
+async function loadClip() {
+  ui.retryLoad.hidden = true;
+  if (location.protocol === "file:") {
+    ui.screenText.textContent = "Сайт нужно открыть через локальный сервер. Запустите в папке проекта «python -m http.server» и откройте http://localhost:8000";
+    return;
+  }
+  ui.screenText.textContent = "Загружаем клип…";
+  try {
+    const [bytes, audioBlob] = await Promise.all([
+      fetchAsset("assets/frames.bin").then(unpackFrames),
+      fetchAsset("assets/audio.m4a").then((response) => response.blob()),
+    ]);
+    clip = { bytes, count: bytes.length / FRAME_BYTES, audioBlob };
+  } catch (error) {
+    console.error(error);
+    ui.screenText.textContent = "Не удалось загрузить клип. Проверьте интернет и попробуйте ещё раз.";
+    ui.retryLoad.hidden = false;
+    return;
+  }
+  audio.src = URL.createObjectURL(clip.audioBlob);
+  audio.currentTime = currentFrame / FPS;
+  ui.seek.max = clip.count - 1;
+  ui.play.disabled = ui.seek.disabled = ui.create.disabled = false;
+  ui.screenMessage.hidden = true;
+  showFrame(currentFrame);
+}
+
+/* ---------- Rendering, shared by the preview and the export ---------- */
+
+function drawTile(canvas, slot) {
+  const ctx = canvas.getContext("2d");
+  const size = canvas.width;
+  ctx.fillStyle = slot.color;
+  ctx.fillRect(0, 0, size, size);
+  if (!slot.image) return;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(slot.image, 0, 0, size, size);
+}
+
+class Renderer {
+  constructor(canvas) {
+    this.ctx = canvas.getContext("2d");
+    this.mask = document.createElement("canvas");
+    this.maskCtx = this.mask.getContext("2d");
+  }
+
+  configure(gridCols) {
+    this.cols = gridCols;
+    this.block = BASE_COLS / gridCols;
+    this.rows = BASE_ROWS / this.block;
+    this.mask.width = this.cols;
+    this.mask.height = this.rows;
+    this.maskData = this.maskCtx.createImageData(this.cols, this.rows);
+    this.darkLayer = this.buildLayer(slots.dark);
+    this.lightLayer = this.buildLayer(slots.light);
+  }
+
+  // A full frame filled with one pixel; frames are then cut out of the two layers.
+  buildLayer(slot) {
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = WIDTH / this.cols;
+    drawTile(tile, slot);
+    const layer = document.createElement("canvas");
+    layer.width = WIDTH;
+    layer.height = HEIGHT;
+    const ctx = layer.getContext("2d");
+    ctx.fillStyle = ctx.createPattern(tile, "repeat");
+    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+    return layer;
+  }
+
+  draw(index) {
+    const { cols: gridCols, rows, block, ctx } = this;
+    const pixels = this.maskData.data;
+    const start = index * FRAME_BYTES * 8;
+    const half = (block * block) / 2;
+    for (let y = 0, out = 3; y < rows; y++) {
+      for (let x = 0; x < gridCols; x++, out += 4) {
+        let light = 0;
+        for (let dy = 0; dy < block; dy++) {
+          let bit = start + (y * block + dy) * BASE_COLS + x * block;
+          for (let dx = 0; dx < block; dx++, bit++) {
+            light += (clip.bytes[bit >> 3] >> (7 - (bit & 7))) & 1;
+          }
+        }
+        pixels[out] = light >= half ? 0 : 255;
+      }
+    }
+    this.maskCtx.putImageData(this.maskData, 0, 0);
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.globalCompositeOperation = "copy";
+    ctx.drawImage(this.mask, 0, 0, WIDTH, HEIGHT);
+    ctx.globalCompositeOperation = "source-in";
+    ctx.drawImage(this.darkLayer, 0, 0);
+    ctx.globalCompositeOperation = "destination-over";
+    ctx.drawImage(this.lightLayer, 0, 0);
+  }
+}
+
+const preview = new Renderer(ui.preview);
+
+/* ---------- Playback ---------- */
+
+function formatTime(seconds) {
+  const whole = Math.floor(seconds);
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
+}
+
+function showFrame(index) {
+  currentFrame = Math.max(0, Math.min(clip.count - 1, index));
+  preview.draw(currentFrame);
+  const now = formatTime(currentFrame / FPS);
+  ui.seek.value = currentFrame;
+  ui.seek.setAttribute("aria-valuetext", now);
+  ui.time.textContent = `${now} / ${formatTime(clip.count / FPS)}`;
+}
+
+function tick() {
+  if (audio.paused) return;
+  const frame = Math.floor(audio.currentTime * FPS);
+  if (frame !== currentFrame) showFrame(frame);
+  requestAnimationFrame(tick);
+}
+
+function updatePlayButton() {
+  ui.play.classList.toggle("is-playing", !audio.paused);
+  ui.play.setAttribute("aria-label", audio.paused ? "Воспроизвести" : "Пауза");
+}
+
+audio.addEventListener("play", () => { updatePlayButton(); tick(); });
+audio.addEventListener("pause", updatePlayButton);
+ui.play.addEventListener("click", () => {
+  if (audio.paused) audio.play().catch(console.error);
+  else audio.pause();
+});
+ui.seek.addEventListener("input", () => {
+  const frame = Number(ui.seek.value);
+  audio.currentTime = frame / FPS;
+  showFrame(frame);
+});
+ui.mute.addEventListener("click", () => {
+  audio.muted = !audio.muted;
+  ui.mute.setAttribute("aria-pressed", String(audio.muted));
+});
+
+/* ---------- Pixels ---------- */
+
+// Average brightness of a tile, 0 to 1.
+function tileLuma(slot) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 32;
+  drawTile(canvas, slot);
+  const { data } = canvas.getContext("2d").getImageData(0, 0, 32, 32);
+  let sum = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    sum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+  }
+  return sum / (data.length / 4) / 255;
+}
+
+function imageHasAlpha(image) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 64;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(image, 0, 0, 64, 64);
+  const { data } = ctx.getImageData(0, 0, 64, 64);
+  for (let i = 3; i < data.length; i += 4) if (data[i] < 250) return true;
+  return false;
+}
+
+// Returns the centre square of the picture (the part a pixel shows) as a canvas
+// of bounded size. Decoded through <img> so that SVG works too.
+async function decodeImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    const side = Math.min(width, height);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = Math.min(side, 1024);
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, (width - side) / 2, (height - side) / 2, side, side, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function pixelsChanged() {
+  for (const slot of Object.values(slots)) {
+    const { tile, hint, colorLabel, colorInput, reset } = slot.ui;
+    drawTile(tile.querySelector("canvas"), slot);
+    tile.classList.toggle("has-image", Boolean(slot.image));
+    tile.style.setProperty("--tile-ink", tileLuma(slot) > 0.45 ? "#0b0b0b" : "#fff");
+    hint.textContent = slot.image ? "Заменить" : "Выбрать картинку";
+    // The colour is only offered when some of it can be seen.
+    colorLabel.hidden = Boolean(slot.image) && !slot.hasAlpha;
+    colorLabel.querySelector("span").textContent = slot.image ? "Фон" : "Цвет";
+    colorInput.value = slot.color;
+    reset.hidden = !slot.image && slot.color === slot.defaultColor;
+  }
+  ui.contrastNote.hidden = Math.abs(tileLuma(slots.dark) - tileLuma(slots.light)) >= MIN_LUMA_GAP;
+  ui.sizeNote.textContent = cols === BASE_COLS
+    ? "Силуэты самые чёткие, но сами картинки не разглядеть."
+    : "Чем крупнее пиксель, тем лучше видно картинки и тем грубее силуэты.";
+  preview.configure(cols);
+  if (clip) showFrame(currentFrame);
+  discardResult();
+}
+
+async function setImage(slot, file) {
+  ui.fileError.hidden = true;
+  const request = ++slot.request;
+  try {
+    const image = await decodeImage(file);
+    if (request !== slot.request || exportJob) return;
+    slot.image = image;
+    slot.hasAlpha = imageHasAlpha(image);
+    pixelsChanged();
+  } catch (error) {
+    console.error(error);
+    if (request !== slot.request) return;
+    ui.fileError.textContent = `Не получилось открыть «${file.name}». Подойдёт картинка JPG, PNG, WebP, GIF или SVG.`;
+    ui.fileError.hidden = false;
+  }
+}
+
+for (const [name, slot] of Object.entries(slots)) {
+  const root = document.querySelector(`[data-slot="${name}"]`);
+  const tile = root.querySelector(".tile");
+  const fileInput = root.querySelector('input[type="file"]');
+  slot.ui = {
+    tile,
+    hint: root.querySelector(".tile-hint"),
+    colorLabel: root.querySelector(".color"),
+    colorInput: root.querySelector('input[type="color"]'),
+    reset: root.querySelector(".reset"),
+  };
+  fileInput.addEventListener("change", () => {
+    const [file] = fileInput.files;
+    fileInput.value = ""; // Lets the same file be chosen again.
+    if (file) setImage(slot, file);
+  });
+  slot.ui.colorInput.addEventListener("input", () => {
+    slot.color = slot.ui.colorInput.value;
+    pixelsChanged();
+  });
+  slot.ui.reset.addEventListener("click", () => {
+    slot.request++;
+    Object.assign(slot, { image: null, hasAlpha: false, color: slot.defaultColor });
+    ui.fileError.hidden = true;
+    pixelsChanged();
+    fileInput.focus();
+  });
+  tile.addEventListener("dragover", () => { if (!exportJob) tile.classList.add("is-dragover"); });
+  tile.addEventListener("dragleave", () => tile.classList.remove("is-dragover"));
+  tile.addEventListener("drop", (event) => {
+    tile.classList.remove("is-dragover");
+    const [file] = event.dataTransfer.files;
+    if (file && !exportJob) setImage(slot, file);
+  });
+}
+// A file dropped past a tile must not navigate away from the page.
+for (const type of ["dragover", "drop"]) window.addEventListener(type, (event) => event.preventDefault());
+
+for (const radio of document.querySelectorAll('input[name="cols"]')) {
+  if (radio.checked) cols = Number(radio.value); // Browsers may restore this on reload.
+  radio.addEventListener("change", () => {
+    cols = Number(radio.value);
+    pixelsChanged();
+  });
+}
+
+/* ---------- Export ---------- */
+
+// Lets the page repaint. Unlike setTimeout, not throttled in background tabs.
+function yieldToPage() {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
+    channel.port2.postMessage(0);
+  });
+}
+
+async function renderVideo(job, onProgress) {
+  const M = Mediabunny;
+  const quality = new M.Quality("high");
+  const codec = "VideoEncoder" in window && await M.getFirstEncodableVideoCodec(
+    ["avc", "vp9", "av1"], { width: WIDTH, height: HEIGHT, quality, frameRate: FPS });
+  if (!codec) throw Object.assign(new Error("No video encoder"), { unsupported: true });
+
+  const canvas = document.createElement("canvas");
+  canvas.width = WIDTH;
+  canvas.height = HEIGHT;
+  const renderer = new Renderer(canvas);
+  renderer.configure(cols);
+
+  const input = new M.Input({ source: new M.BlobSource(clip.audioBlob), formats: M.ALL_FORMATS });
+  const output = new M.Output({ format: new M.Mp4OutputFormat(), target: new M.BufferTarget() });
+  try {
+    const track = await input.getPrimaryAudioTrack();
+    const decoderConfig = await track.getDecoderConfig();
+    const packets = new M.EncodedPacketSink(track).packets();
+    const videoSource = new M.CanvasSource(canvas, { codec, quality });
+    const audioSource = new M.EncodedAudioPacketSource(await track.getCodec()); // Copied as is.
+    output.addVideoTrack(videoSource, { frameRate: FPS });
+    output.addAudioTrack(audioSource);
+    await output.start();
+
+    let packet = (await packets.next()).value;
+    const addAudioUntil = async (time) => {
+      while (packet && packet.timestamp <= time) {
+        await audioSource.add(packet, { decoderConfig });
+        packet = (await packets.next()).value;
+      }
+    };
+
+    let lastYield = performance.now();
+    for (let i = 0; i < clip.count; i++) {
+      if (job.cancelled) return null;
+      await addAudioUntil(i / FPS);
+      renderer.draw(i);
+      await videoSource.add(i / FPS, 1 / FPS);
+      if (performance.now() - lastYield > 30) {
+        onProgress(i);
+        await yieldToPage();
+        lastYield = performance.now();
+      }
+    }
+    await addAudioUntil(Infinity);
+    await output.finalize();
+    return job.cancelled ? null : new Blob([output.target.buffer], { type: "video/mp4" });
+  } finally {
+    if (output.state !== "finalized") await output.cancel().catch(console.error);
+    input.dispose();
+  }
+}
+
+function discardResult() {
+  if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+  downloadUrl = null;
+  ui.download.hidden = true;
+  ui.create.hidden = false;
+  ui.exportNote.textContent = DEFAULT_EXPORT_NOTE;
+  ui.exportNote.classList.remove("error");
+}
+
+function setExporting(active) {
+  ui.settings.disabled = active;
+  ui.play.disabled = ui.seek.disabled = active;
+  ui.progressBox.hidden = !active;
+  ui.create.hidden = active;
+}
+
+async function createVideo() {
+  if (exportJob) return;
+  audio.pause();
+  discardResult();
+  const job = (exportJob = { cancelled: false });
+  const returnTo = currentFrame;
+  setExporting(true);
+  ui.progress.value = 0;
+  ui.progressText.textContent = "Готовим видео…";
+  ui.exportNote.textContent = "Не закрывайте вкладку, пока видео создаётся.";
+  ui.cancel.focus();
+
+  const started = performance.now();
+  let lastUpdate = 0;
+  let blob = null;
+  let failure = null;
+  try {
+    blob = await renderVideo(job, (frame) => {
+      const now = performance.now();
+      if (job.cancelled || now - lastUpdate < 500) return;
+      lastUpdate = now;
+      const done = (frame + 1) / clip.count;
+      const left = Math.ceil(((now - started) / 1000) * (1 - done) / done);
+      ui.progress.value = done;
+      ui.progressText.textContent = `${Math.floor(done * 100)} %` +
+        (now - started > 3000 ? `, осталось ${formatTime(left)}` : "");
+      showFrame(frame);
+    });
+  } catch (error) {
+    console.error(error);
+    failure = error;
+  }
+
+  exportJob = null;
+  setExporting(false);
+  showFrame(returnTo);
+  if (blob) {
+    downloadUrl = URL.createObjectURL(blob);
+    ui.download.href = downloadUrl;
+    ui.download.textContent = `Скачать видео, ${Math.max(1, Math.round(blob.size / 1e6))} МБ`;
+    ui.download.hidden = false;
+    ui.create.hidden = true;
+    ui.exportNote.textContent = "Видео готово. Если поменять пиксели, его нужно будет создать заново.";
+    ui.download.focus();
+    return;
+  }
+  discardResult();
+  if (failure) {
+    ui.exportNote.classList.add("error");
+    ui.exportNote.textContent = failure.unsupported
+      ? "Этот браузер не умеет создавать видео. Откройте сайт в свежей версии Chrome, Edge или Safari."
+      : "Не удалось создать видео. Закройте лишние вкладки, чтобы освободить память, и попробуйте ещё раз.";
+  }
+  ui.create.focus();
+}
+
+ui.create.addEventListener("click", createVideo);
+ui.cancel.addEventListener("click", () => {
+  if (!exportJob) return;
+  exportJob.cancelled = true;
+  ui.progressText.textContent = "Отменяем…";
+});
+ui.retryLoad.addEventListener("click", loadClip);
+window.addEventListener("beforeunload", (event) => { if (exportJob) event.preventDefault(); });
+
+pixelsChanged();
+loadClip();

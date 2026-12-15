@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bad Apple из ваших картинок</title>
+  <meta name="description" content="Замените чёрный и белый в Bad Apple своими картинками и скачайте готовое видео.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 2 2'%3E%3Cpath d='M0 0h2v2H0z' fill='%23fff'/%3E%3Cpath d='M0 0h1v2H0z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="header">
+    <h1>Bad Apple из ваших картинок</h1>
+    <p>Загрузите одну или две картинки: из них, как из пикселей, соберётся весь клип.</p>
+  </header>
+
+  <main class="workspace">
+    <section class="viewer" aria-label="Предпросмотр">
+      <div class="screen">
+        <canvas id="preview" width="1920" height="1080" role="img" aria-label="Кадр будущего видео"></canvas>
+        <div class="screen-message" id="screenMessage" role="status">
+          <p id="screenText">Загружаем клип…</p>
+          <button type="button" class="button" id="retryLoad" hidden>Повторить</button>
+        </div>
+      </div>
+      <div class="transport">
+        <button type="button" class="play" id="play" aria-label="Воспроизвести" disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path class="icon-play" d="M5 3v14l12-7z"/>
+            <path class="icon-pause" d="M4 3h4v14H4zM12 3h4v14h-4z"/>
+          </svg>
+        </button>
+        <input type="range" id="seek" min="0" max="1" step="1" value="0" aria-label="Позиция в клипе" disabled>
+        <span class="time" id="time">0:00 / 0:00</span>
+        <button type="button" class="text-button" id="mute" aria-pressed="false">Без звука</button>
+      </div>
+    </section>
+
+    <section class="controls" aria-label="Настройки видео">
+      <fieldset class="settings" id="settings">
+        <legend class="visually-hidden">Пиксели и их размер</legend>
+
+        <div class="pair">
+          <div class="slot" data-slot="dark">
+            <h2>Вместо чёрного</h2>
+            <label class="tile">
+              <input type="file" accept="image/*" class="visually-hidden" aria-label="Картинка вместо чёрного">
+              <canvas width="360" height="360" aria-hidden="true"></canvas>
+              <span class="tile-hint">Выбрать картинку</span>
+            </label>
+            <div class="slot-options">
+              <label class="color"><input type="color" value="#000000"><span>Цвет</span></label>
+              <button type="button" class="text-button reset" hidden>Сбросить</button>
+            </div>
+          </div>
+
+          <div class="slot" data-slot="light">
+            <h2>Вместо белого</h2>
+            <label class="tile">
+              <input type="file" accept="image/*" class="visually-hidden" aria-label="Картинка вместо белого">
+              <canvas width="360" height="360" aria-hidden="true"></canvas>
+              <span class="tile-hint">Выбрать картинку</span>
+            </label>
+            <div class="slot-options">
+              <label class="color"><input type="color" value="#ffffff"><span>Цвет</span></label>
+              <button type="button" class="text-button reset" hidden>Сбросить</button>
+            </div>
+          </div>
+        </div>
+        <p class="note error" id="fileError" role="alert" hidden></p>
+        <p class="note" id="contrastNote" role="status" hidden>Пиксели почти одинаковы по яркости, поэтому силуэты будет плохо видно. Возьмите одну картинку темнее, а другую светлее.</p>
+
+        <fieldset class="sizes">
+          <legend>Размер пикселя</legend>
+          <div class="segments">
+            <label><input type="radio" name="cols" value="48"><span>Крупный</span></label>
+            <label><input type="radio" name="cols" value="64" checked><span>Средний</span></label>
+            <label><input type="radio" name="cols" value="96"><span>Мелкий</span></label>
+            <label><input type="radio" name="cols" value="192"><span>Точка</span></label>
+          </div>
+          <p class="note" id="sizeNote"></p>
+        </fieldset>
+      </fieldset>
+
+      <div class="export">
+        <button type="button" class="button primary" id="create" disabled>Создать видео</button>
+
+        <div id="progressBox" hidden>
+          <div class="progress-head">
+            <span id="progressText">Готовим видео…</span>
+            <button type="button" class="text-button" id="cancel">Отменить</button>
+          </div>
+          <progress id="progress" max="1" value="0" aria-label="Создание видео"></progress>
+        </div>
+
+        <a class="button primary" id="download" download="bad-apple.mp4" hidden>Скачать видео</a>
+
+        <p class="note" id="exportNote" role="status">MP4 со звуком, 1920×1080, 3:39. Картинки остаются на вашем устройстве.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="vendor/mediabunny.min.js" defer></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
