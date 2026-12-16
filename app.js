@@ -9,10 +9,14 @@ const WIDTH = 1920;
 const HEIGHT = 1080;
 const START_FRAME = 29 * FPS; // The clip opens on a blank screen; start on a silhouette.
 const MIN_LUMA_GAP = 0.2;
+const MAX_MERGE = 16; // Largest square, in cells, shown as one picture. A power of two.
+const DARK = 0;
+const LIGHT = 1;
+const MIXED = 2;
 
 const ui = Object.fromEntries([
   "preview", "screenMessage", "screenText", "retryLoad", "play", "seek", "time", "mute",
-  "settings", "fileError", "contrastNote", "sizeNote", "create", "progressBox",
+  "settings", "fileError", "contrastNote", "create", "progressBox",
   "progressText", "progress", "cancel", "download", "exportNote",
 ].map((id) => [id, document.getElementById(id)]));
 const DEFAULT_EXPORT_NOTE = ui.exportNote.textContent;
@@ -82,45 +86,42 @@ function drawTile(canvas, slot) {
   ctx.drawImage(slot.image, 0, 0, size, size);
 }
 
+// Draws a frame as a quadtree: a square of up to MAX_MERGE x MAX_MERGE cells of
+// one colour becomes a single large picture, and only the outlines use small ones.
 class Renderer {
   constructor(canvas) {
     this.ctx = canvas.getContext("2d");
-    this.mask = document.createElement("canvas");
-    this.maskCtx = this.mask.getContext("2d");
   }
 
   configure(gridCols) {
-    this.cols = gridCols;
+    this.cell = WIDTH / gridCols;
     this.block = BASE_COLS / gridCols;
-    this.rows = BASE_ROWS / this.block;
-    this.mask.width = this.cols;
-    this.mask.height = this.rows;
-    this.maskData = this.maskCtx.createImageData(this.cols, this.rows);
-    this.darkLayer = this.buildLayer(slots.dark);
-    this.lightLayer = this.buildLayer(slots.light);
+    // levels[k] describes squares of 2^k cells: DARK, LIGHT or MIXED.
+    // Only squares that fit the frame completely are stored.
+    this.levels = [];
+    for (let size = 1; size <= MAX_MERGE; size *= 2) {
+      const cols = Math.floor(gridCols / size);
+      const rows = Math.floor(BASE_ROWS / this.block / size);
+      this.levels.push({
+        size, cols, rows,
+        squares: new Uint8Array(cols * rows),
+        tiles: [slots.dark, slots.light].map((slot) => {
+          const tile = document.createElement("canvas");
+          tile.width = tile.height = size * this.cell;
+          drawTile(tile, slot);
+          return tile;
+        }),
+      });
+    }
   }
 
-  // A full frame filled with one pixel; frames are then cut out of the two layers.
-  buildLayer(slot) {
-    const tile = document.createElement("canvas");
-    tile.width = tile.height = WIDTH / this.cols;
-    drawTile(tile, slot);
-    const layer = document.createElement("canvas");
-    layer.width = WIDTH;
-    layer.height = HEIGHT;
-    const ctx = layer.getContext("2d");
-    ctx.fillStyle = ctx.createPattern(tile, "repeat");
-    ctx.fillRect(0, 0, WIDTH, HEIGHT);
-    return layer;
-  }
-
-  draw(index) {
-    const { cols: gridCols, rows, block, ctx } = this;
-    const pixels = this.maskData.data;
+  readCells(index) {
+    const { block } = this;
+    const { cols, rows, squares } = this.levels[0];
     const start = index * FRAME_BYTES * 8;
     const half = (block * block) / 2;
-    for (let y = 0, out = 3; y < rows; y++) {
-      for (let x = 0; x < gridCols; x++, out += 4) {
+    for (let y = 0, out = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++, out++) {
         let light = 0;
         for (let dy = 0; dy < block; dy++) {
           let bit = start + (y * block + dy) * BASE_COLS + x * block;
@@ -128,18 +129,48 @@ class Renderer {
             light += (clip.bytes[bit >> 3] >> (7 - (bit & 7))) & 1;
           }
         }
-        pixels[out] = light >= half ? 0 : 255;
+        squares[out] = light >= half ? LIGHT : DARK;
       }
     }
-    this.maskCtx.putImageData(this.maskData, 0, 0);
+  }
 
-    ctx.imageSmoothingEnabled = false;
-    ctx.globalCompositeOperation = "copy";
-    ctx.drawImage(this.mask, 0, 0, WIDTH, HEIGHT);
-    ctx.globalCompositeOperation = "source-in";
-    ctx.drawImage(this.darkLayer, 0, 0);
-    ctx.globalCompositeOperation = "destination-over";
-    ctx.drawImage(this.lightLayer, 0, 0);
+  mergeCells() {
+    for (let k = 1; k < this.levels.length; k++) {
+      const { cols, rows, squares } = this.levels[k];
+      const child = this.levels[k - 1];
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          const i = 2 * y * child.cols + 2 * x;
+          const value = child.squares[i];
+          const same = value === child.squares[i + 1] &&
+            value === child.squares[i + child.cols] &&
+            value === child.squares[i + child.cols + 1];
+          squares[y * cols + x] = same ? value : MIXED;
+        }
+      }
+    }
+  }
+
+  drawSquare(k, x, y) {
+    const { size, cols, rows, squares, tiles } = this.levels[k];
+    const side = size * this.cell;
+    if (x * side >= WIDTH || y * side >= HEIGHT) return;
+    const value = x < cols && y < rows ? squares[y * cols + x] : MIXED;
+    if (value !== MIXED) {
+      this.ctx.drawImage(tiles[value], x * side, y * side);
+      return;
+    }
+    for (let i = 0; i < 4; i++) this.drawSquare(k - 1, 2 * x + (i & 1), 2 * y + (i >> 1));
+  }
+
+  draw(index) {
+    this.readCells(index);
+    this.mergeCells();
+    const top = this.levels.length - 1;
+    const side = MAX_MERGE * this.cell;
+    for (let y = 0; y * side < HEIGHT; y++) {
+      for (let x = 0; x * side < WIDTH; x++) this.drawSquare(top, x, y);
+    }
   }
 }
 
@@ -250,9 +281,6 @@ function pixelsChanged() {
     reset.hidden = !slot.image && slot.color === slot.defaultColor;
   }
   ui.contrastNote.hidden = Math.abs(tileLuma(slots.dark) - tileLuma(slots.light)) >= MIN_LUMA_GAP;
-  ui.sizeNote.textContent = cols === BASE_COLS
-    ? "Силуэты самые чёткие, но сами картинки не разглядеть."
-    : "Чем крупнее пиксель, тем лучше видно картинки и тем грубее силуэты.";
   preview.configure(cols);
   if (clip) showFrame(currentFrame);
   discardResult();
