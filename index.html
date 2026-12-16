@@ -70,7 +70,16 @@
         <p class="note error" id="fileError" role="alert" hidden></p>
         <p class="note" id="contrastNote" role="status" hidden>Пиксели почти одинаковы по яркости, поэтому силуэты будет плохо видно. Возьмите одну картинку темнее, а другую светлее.</p>
 
-        <fieldset class="sizes">
+        <fieldset class="choice">
+          <legend>Сетка</legend>
+          <div class="segments">
+            <label><input type="radio" name="layout" value="merged" checked><span>Большие фото</span></label>
+            <label><input type="radio" name="layout" value="plain"><span>Просто пиксели</span></label>
+          </div>
+          <p class="note" id="layoutNote"></p>
+        </fieldset>
+
+        <fieldset class="choice">
           <legend>Размер пикселя</legend>
           <div class="segments">
             <label><input type="radio" name="cols" value="48"><span>Крупный</span></label>
@@ -78,7 +87,7 @@
             <label><input type="radio" name="cols" value="96"><span>Мелкий</span></label>
             <label><input type="radio" name="cols" value="192"><span>Точка</span></label>
           </div>
-          <p class="note">Чем мельче пиксель, тем чётче силуэты. Ровные области заполняют большие фото, до 16×16 пикселей каждое.</p>
+          <p class="note">Чем мельче пиксель, тем чётче силуэты.</p>
         </fieldset>
       </fieldset>
 

@@ -16,7 +16,7 @@ const MIXED = 2;
 
 const ui = Object.fromEntries([
   "preview", "screenMessage", "screenText", "retryLoad", "play", "seek", "time", "mute",
-  "settings", "fileError", "contrastNote", "create", "progressBox",
+  "settings", "fileError", "contrastNote", "layoutNote", "create", "progressBox",
   "progressText", "progress", "cancel", "download", "exportNote",
 ].map((id) => [id, document.getElementById(id)]));
 const DEFAULT_EXPORT_NOTE = ui.exportNote.textContent;
@@ -26,6 +26,7 @@ const slots = {
   light: { defaultColor: "#ffffff", color: "#ffffff", image: null, hasAlpha: false, request: 0 },
 };
 let cols = 64;
+let merge = true; // Large pictures in uniform areas, or a plain grid.
 let clip = null; // { bytes, count, audioBlob }
 let currentFrame = START_FRAME;
 let exportJob = null; // { cancelled }
@@ -86,20 +87,22 @@ function drawTile(canvas, slot) {
   ctx.drawImage(slot.image, 0, 0, size, size);
 }
 
-// Draws a frame as a quadtree: a square of up to MAX_MERGE x MAX_MERGE cells of
-// one colour becomes a single large picture, and only the outlines use small ones.
+// Draws a frame in one of two ways. Plain: every cell is a picture of the same size.
+// Merged, a quadtree: a square of up to MAX_MERGE x MAX_MERGE cells of one colour
+// becomes a single large picture, and only the outlines use small ones.
 class Renderer {
   constructor(canvas) {
     this.ctx = canvas.getContext("2d");
   }
 
-  configure(gridCols) {
+  configure(gridCols, merge) {
+    this.merge = merge;
     this.cell = WIDTH / gridCols;
     this.block = BASE_COLS / gridCols;
     // levels[k] describes squares of 2^k cells: DARK, LIGHT or MIXED.
     // Only squares that fit the frame completely are stored.
     this.levels = [];
-    for (let size = 1; size <= MAX_MERGE; size *= 2) {
+    for (let size = 1; size <= (merge ? MAX_MERGE : 1); size *= 2) {
       const cols = Math.floor(gridCols / size);
       const rows = Math.floor(BASE_ROWS / this.block / size);
       this.levels.push({
@@ -113,6 +116,16 @@ class Renderer {
         }),
       });
     }
+    // For the plain grid: whole frames of one picture, to copy runs of cells from.
+    this.layers = merge ? null : this.levels[0].tiles.map((tile) => {
+      const layer = document.createElement("canvas");
+      layer.width = WIDTH;
+      layer.height = HEIGHT;
+      const ctx = layer.getContext("2d");
+      ctx.fillStyle = ctx.createPattern(tile, "repeat");
+      ctx.fillRect(0, 0, WIDTH, HEIGHT);
+      return layer;
+    });
   }
 
   readCells(index) {
@@ -163,8 +176,28 @@ class Renderer {
     for (let i = 0; i < 4; i++) this.drawSquare(k - 1, 2 * x + (i & 1), 2 * y + (i >> 1));
   }
 
+  // Copies whole runs of dark cells at once: far fewer calls than one per cell.
+  drawPlain() {
+    const { ctx, cell } = this;
+    const { cols, rows, squares } = this.levels[0];
+    ctx.drawImage(this.layers[LIGHT], 0, 0);
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const from = x;
+        while (x < cols && squares[y * cols + x] === DARK) x++;
+        if (x === from) continue;
+        const rect = [from * cell, y * cell, (x - from) * cell, cell];
+        ctx.drawImage(this.layers[DARK], ...rect, ...rect);
+      }
+    }
+  }
+
   draw(index) {
     this.readCells(index);
+    if (!this.merge) {
+      this.drawPlain();
+      return;
+    }
     this.mergeCells();
     const top = this.levels.length - 1;
     const side = MAX_MERGE * this.cell;
@@ -281,7 +314,10 @@ function pixelsChanged() {
     reset.hidden = !slot.image && slot.color === slot.defaultColor;
   }
   ui.contrastNote.hidden = Math.abs(tileLuma(slots.dark) - tileLuma(slots.light)) >= MIN_LUMA_GAP;
-  preview.configure(cols);
+  ui.layoutNote.textContent = merge
+    ? "Ровные области заполняют большие фото, до 16×16 пикселей каждое."
+    : "Весь кадр собран из картинок одного размера.";
+  preview.configure(cols, merge);
   if (clip) showFrame(currentFrame);
   discardResult();
 }
@@ -341,13 +377,17 @@ for (const [name, slot] of Object.entries(slots)) {
 // A file dropped past a tile must not navigate away from the page.
 for (const type of ["dragover", "drop"]) window.addEventListener(type, (event) => event.preventDefault());
 
-for (const radio of document.querySelectorAll('input[name="cols"]')) {
-  if (radio.checked) cols = Number(radio.value); // Browsers may restore this on reload.
-  radio.addEventListener("change", () => {
-    cols = Number(radio.value);
-    pixelsChanged();
-  });
+function bindRadios(name, apply) {
+  for (const radio of document.querySelectorAll(`input[name="${name}"]`)) {
+    if (radio.checked) apply(radio.value); // Browsers may restore this on reload.
+    radio.addEventListener("change", () => {
+      apply(radio.value);
+      pixelsChanged();
+    });
+  }
 }
+bindRadios("layout", (value) => { merge = value === "merged"; });
+bindRadios("cols", (value) => { cols = Number(value); });
 
 /* ---------- Export ---------- */
 
@@ -371,7 +411,7 @@ async function renderVideo(job, onProgress) {
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   const renderer = new Renderer(canvas);
-  renderer.configure(cols);
+  renderer.configure(cols, merge);
 
   const input = new M.Input({ source: new M.BlobSource(clip.audioBlob), formats: M.ALL_FORMATS });
   const output = new M.Output({ format: new M.Mp4OutputFormat(), target: new M.BufferTarget() });
