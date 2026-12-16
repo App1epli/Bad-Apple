@@ -74,6 +74,7 @@
               <span class="tile-hint">Выбрать картинку</span>
             </label>
             <div class="slot-options">
+              <button type="button" class="text-button crop" hidden>Кадрировать</button>
               <label class="color"><input type="color" value="#000000"><span>Цвет</span></label>
               <button type="button" class="text-button reset" hidden>Сбросить</button>
             </div>
@@ -87,6 +88,7 @@
               <span class="tile-hint">Выбрать картинку</span>
             </label>
             <div class="slot-options">
+              <button type="button" class="text-button crop" hidden>Кадрировать</button>
               <label class="color"><input type="color" value="#ffffff"><span>Цвет</span></label>
               <button type="button" class="text-button reset" hidden>Сбросить</button>
             </div>
@@ -133,6 +135,21 @@
       </div>
     </section>
   </main>
+
+  <dialog class="crop-dialog" id="cropDialog" aria-labelledby="cropTitle">
+    <h2 id="cropTitle">Кадр</h2>
+    <canvas id="cropStage" width="720" height="720" tabindex="0" role="group" aria-label="Фото. Сдвигайте стрелками"></canvas>
+    <p class="note">Перетащите фото, чтобы сдвинуть его. В пиксель попадёт то, что видно в квадрате.</p>
+    <div class="zoom-row">
+      <label for="cropZoom">Масштаб</label>
+      <input type="range" id="cropZoom" min="1" max="6" step="0.01" value="1">
+      <button type="button" class="text-button" id="cropReset">По центру</button>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="button" id="cropCancel">Отмена</button>
+      <button type="button" class="button primary" id="cropDone">Готово</button>
+    </div>
+  </dialog>
 
   <script src="vendor/mediabunny.min.js" defer></script>
   <script src="app.js" defer></script>
