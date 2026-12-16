@@ -75,7 +75,8 @@ h2, .choice legend { font-size: 16px; line-height: 1.3; font-weight: 600; }
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
-  gap: var(--s5);
+  grid-template-rows: auto 1fr;
+  gap: var(--s4) var(--s5);
   align-items: start;
   padding-bottom: var(--s5);
 }
@@ -114,6 +115,14 @@ h2, .choice legend { font-size: 16px; line-height: 1.3; font-weight: 600; }
 .play.is-playing .icon-play { display: none; }
 #seek { flex: 1; min-width: 0; height: var(--control); margin: 0; accent-color: var(--ink); }
 .time { flex: none; font-variant-numeric: tabular-nums; }
+
+/* Part of the clip */
+.part { grid-column: 1; max-width: 560px; }
+.part:disabled { opacity: .5; }
+.start-row { display: flex; align-items: center; gap: var(--s3); font-size: 14px; }
+#start { flex: 1; min-width: 0; height: var(--control); margin: 0; accent-color: var(--ink); }
+
+.controls { grid-column: 2; grid-row: 1 / span 2; }
 
 /* Pixel pair */
 .settings { display: grid; gap: var(--s4); }
@@ -213,10 +222,11 @@ progress::-webkit-progress-value { background: var(--ink); }
 progress::-moz-progress-bar { background: var(--ink); }
 
 @media (max-width: 960px) {
-  .workspace { grid-template-columns: minmax(0, 1fr); gap: var(--s4); }
+  /* Not a grid: there a sticky item cannot leave its own row. */
+  .workspace { display: flex; flex-direction: column; align-items: stretch; }
   /* Keep the result in view while the pixels below are being changed. */
   .viewer { position: sticky; top: 0; z-index: 2; background: var(--ground); padding-bottom: var(--s2); }
-  .controls { width: 100%; max-width: 560px; margin-inline: auto; }
+  .part, .controls { width: 100%; max-width: 560px; margin-inline: auto; }
 }
 @media (max-width: 560px) {
   .header, .workspace { width: calc(100% - 2 * var(--s3)); }

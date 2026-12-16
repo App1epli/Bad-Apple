@@ -18,8 +18,8 @@ const ui = Object.fromEntries([
   "preview", "screenMessage", "screenText", "retryLoad", "play", "seek", "time", "mute",
   "settings", "fileError", "contrastNote", "layoutNote", "create", "progressBox",
   "progressText", "progress", "cancel", "download", "exportNote",
+  "part", "startRow", "start", "startText",
 ].map((id) => [id, document.getElementById(id)]));
-const DEFAULT_EXPORT_NOTE = ui.exportNote.textContent;
 
 const slots = {
   dark: { defaultColor: "#000000", color: "#000000", image: null, hasAlpha: false, request: 0 },
@@ -29,7 +29,9 @@ let cols = 64;
 let merge = true; // Large pictures in uniform areas, or a plain grid.
 let clip = null; // { bytes, count, audioBlob }
 let currentFrame = START_FRAME;
-let exportJob = null; // { cancelled }
+let partLength = 0; // Seconds to export, 0 for the whole clip.
+let partStart = 0; // Seconds.
+let exportJob = null; // { cancelled, from, to }
 let downloadUrl = null;
 const audio = new Audio();
 
@@ -68,11 +70,11 @@ async function loadClip() {
     return;
   }
   audio.src = URL.createObjectURL(clip.audioBlob);
-  audio.currentTime = currentFrame / FPS;
-  ui.seek.max = clip.count - 1;
-  ui.play.disabled = ui.seek.disabled = ui.create.disabled = false;
+  updatePart();
+  ui.play.disabled = ui.seek.disabled = ui.create.disabled = ui.part.disabled = false;
   ui.screenMessage.hidden = true;
-  showFrame(currentFrame);
+  seekTo(partLength ? partRange().from : currentFrame);
+  describeVideo();
 }
 
 /* ---------- Rendering, shared by the preview and the export ---------- */
@@ -216,18 +218,36 @@ function formatTime(seconds) {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
+// The chosen part as frames [from, to). The preview and the export both use it.
+function partRange() {
+  if (!partLength) return { from: 0, to: clip.count };
+  return { from: partStart * FPS, to: (partStart + partLength) * FPS };
+}
+
 function showFrame(index) {
-  currentFrame = Math.max(0, Math.min(clip.count - 1, index));
+  const { from, to } = partRange();
+  currentFrame = Math.max(from, Math.min(to - 1, index));
   preview.draw(currentFrame);
-  const now = formatTime(currentFrame / FPS);
+  const now = formatTime((currentFrame - from) / FPS);
   ui.seek.value = currentFrame;
   ui.seek.setAttribute("aria-valuetext", now);
-  ui.time.textContent = `${now} / ${formatTime(clip.count / FPS)}`;
+  ui.time.textContent = `${now} / ${formatTime((to - from) / FPS)}`;
+}
+
+function seekTo(frame) {
+  audio.currentTime = frame / FPS;
+  showFrame(frame);
 }
 
 function tick() {
   if (audio.paused) return;
   const frame = Math.floor(audio.currentTime * FPS);
+  const { from, to } = partRange();
+  if (partLength && frame >= to) {
+    audio.pause();
+    seekTo(from);
+    return;
+  }
   if (frame !== currentFrame) showFrame(frame);
   requestAnimationFrame(tick);
 }
@@ -243,14 +263,44 @@ ui.play.addEventListener("click", () => {
   if (audio.paused) audio.play().catch(console.error);
   else audio.pause();
 });
-ui.seek.addEventListener("input", () => {
-  const frame = Number(ui.seek.value);
-  audio.currentTime = frame / FPS;
-  showFrame(frame);
-});
+ui.seek.addEventListener("input", () => seekTo(Number(ui.seek.value)));
 ui.mute.addEventListener("click", () => {
   audio.muted = !audio.muted;
   ui.mute.setAttribute("aria-pressed", String(audio.muted));
+});
+
+/* ---------- Part of the clip ---------- */
+
+function updatePart() {
+  ui.startRow.hidden = !partLength;
+  if (!clip) return;
+  const lastStart = Math.floor(clip.count / FPS) - partLength;
+  partStart = Math.min(partStart, lastStart);
+  ui.start.max = lastStart;
+  ui.start.value = partStart;
+  ui.startText.textContent = `${formatTime(partStart)}–${formatTime(partStart + partLength)}`;
+  ui.start.setAttribute("aria-valuetext", formatTime(partStart));
+  const { from, to } = partRange();
+  ui.seek.min = from;
+  ui.seek.max = to - 1;
+}
+
+function setPartLength(seconds) {
+  // A part first starts at the moment that is on the screen.
+  if (!partLength) partStart = Math.floor(currentFrame / FPS);
+  partLength = seconds;
+  updatePart();
+  if (!clip) return;
+  audio.pause();
+  seekTo(partLength ? partRange().from : currentFrame);
+}
+
+ui.start.addEventListener("input", () => {
+  partStart = Number(ui.start.value);
+  audio.pause();
+  updatePart();
+  seekTo(partRange().from);
+  discardResult();
 });
 
 /* ---------- Pixels ---------- */
@@ -387,6 +437,7 @@ function bindRadios(name, apply) {
   }
 }
 bindRadios("layout", (value) => { merge = value === "merged"; });
+bindRadios("part", (value) => setPartLength(Number(value)));
 bindRadios("cols", (value) => { cols = Number(value); });
 
 /* ---------- Export ---------- */
@@ -418,7 +469,12 @@ async function renderVideo(job, onProgress) {
   try {
     const track = await input.getPrimaryAudioTrack();
     const decoderConfig = await track.getDecoderConfig();
-    const packets = new M.EncodedPacketSink(track).packets();
+    const { from, to } = job;
+    const sink = new M.EncodedPacketSink(track);
+    // A part begins with the packet that is sounding at its start, moved to zero.
+    const firstPacket = from > 0 ? await sink.getPacket(from / FPS) : null;
+    const audioShift = firstPacket ? firstPacket.timestamp : 0;
+    const packets = sink.packets(firstPacket ?? undefined);
     const videoSource = new M.CanvasSource(canvas, { codec, quality });
     const audioSource = new M.EncodedAudioPacketSource(await track.getCodec()); // Copied as is.
     output.addVideoTrack(videoSource, { frameRate: FPS });
@@ -427,25 +483,26 @@ async function renderVideo(job, onProgress) {
 
     let packet = (await packets.next()).value;
     const addAudioUntil = async (time) => {
-      while (packet && packet.timestamp <= time) {
-        await audioSource.add(packet, { decoderConfig });
+      while (packet && packet.timestamp - audioShift < time) {
+        const { data, type, timestamp, duration } = packet;
+        await audioSource.add(new M.EncodedPacket(data, type, timestamp - audioShift, duration), { decoderConfig });
         packet = (await packets.next()).value;
       }
     };
 
     let lastYield = performance.now();
-    for (let i = 0; i < clip.count; i++) {
+    for (let i = from; i < to; i++) {
       if (job.cancelled) return null;
-      await addAudioUntil(i / FPS);
+      const time = (i - from) / FPS;
+      await addAudioUntil(time + 1 / FPS);
       renderer.draw(i);
-      await videoSource.add(i / FPS, 1 / FPS);
+      await videoSource.add(time, 1 / FPS);
       if (performance.now() - lastYield > 30) {
         onProgress(i);
         await yieldToPage();
         lastYield = performance.now();
       }
     }
-    await addAudioUntil(Infinity);
     await output.finalize();
     return job.cancelled ? null : new Blob([output.target.buffer], { type: "video/mp4" });
   } finally {
@@ -454,17 +511,23 @@ async function renderVideo(job, onProgress) {
   }
 }
 
+function describeVideo() {
+  if (!clip) return; // The page itself says it for the whole clip.
+  const { from, to } = partRange();
+  ui.exportNote.textContent = `MP4 со звуком, ${WIDTH}×${HEIGHT}, ${formatTime((to - from) / FPS)}. Картинки остаются на вашем устройстве.`;
+}
+
 function discardResult() {
   if (downloadUrl) URL.revokeObjectURL(downloadUrl);
   downloadUrl = null;
   ui.download.hidden = true;
   ui.create.hidden = false;
-  ui.exportNote.textContent = DEFAULT_EXPORT_NOTE;
+  describeVideo();
   ui.exportNote.classList.remove("error");
 }
 
 function setExporting(active) {
-  ui.settings.disabled = active;
+  ui.settings.disabled = ui.part.disabled = active;
   ui.play.disabled = ui.seek.disabled = active;
   ui.progressBox.hidden = !active;
   ui.create.hidden = active;
@@ -474,7 +537,7 @@ async function createVideo() {
   if (exportJob) return;
   audio.pause();
   discardResult();
-  const job = (exportJob = { cancelled: false });
+  const job = (exportJob = { cancelled: false, ...partRange() });
   const returnTo = currentFrame;
   setExporting(true);
   ui.progress.value = 0;
@@ -491,7 +554,7 @@ async function createVideo() {
       const now = performance.now();
       if (job.cancelled || now - lastUpdate < 500) return;
       lastUpdate = now;
-      const done = (frame + 1) / clip.count;
+      const done = (frame + 1 - job.from) / (job.to - job.from);
       const left = Math.ceil(((now - started) / 1000) * (1 - done) / done);
       ui.progress.value = done;
       ui.progressText.textContent = `${Math.floor(done * 100)} %` +
@@ -512,7 +575,7 @@ async function createVideo() {
     ui.download.textContent = `Скачать видео, ${Math.max(1, Math.round(blob.size / 1e6))} МБ`;
     ui.download.hidden = false;
     ui.create.hidden = true;
-    ui.exportNote.textContent = "Видео готово. Если поменять пиксели, его нужно будет создать заново.";
+    ui.exportNote.textContent = "Видео готово. Если поменять настройки, его нужно будет создать заново.";
     ui.download.focus();
     return;
   }
